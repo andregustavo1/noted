@@ -69,14 +69,29 @@ const mergeChars = (base, mine, theirs) => {
 
 // How much of a base line a side's version of it kept (common start and end), 0..1: at half or more it counts as the
 // same line edited, below that as the line replaced by another.
-const kept = (b, s) => {
-    if (b === s) return 1;
-    if (!b.length) return 0;
-    let p = 0;
-    while (p < b.length && p < s.length && b[p] === s[p]) p++;
-    let q = 0;
-    while (q < b.length - p && q < s.length - p && b[b.length - 1 - q] === s[s.length - 1 - q]) q++;
-    return (p + q) / b.length;
+// Counted as the characters both have in the same order (a box ticked and a word added still keep most of the line);
+// for very long lines, just the common start and end, with the box's state ignored.
+// The line's prefix (indent, alignment, list marker; lines.js) is left out: two tasks share "- [ ] " and nothing else.
+const MARKER = /^\t*(?:<[crj]> )?(?:- \[[ xX]\] |- |\d+\. |#{1,3} )?/;
+const kept = (base, side) => {
+    if (base === side) return 1;
+    const b = base.replace(MARKER, ""), s = side.replace(MARKER, "");
+    if (!b.length) return s.length ? 0 : 1;
+    if (b.length * s.length > 40000) {
+        const [x, y] = [b, s].map((v) => v.replace(/\[[ xX]\]/, "[ ]"));
+        let p = 0;
+        while (p < x.length && p < y.length && x[p] === y[p]) p++;
+        let q = 0;
+        while (q < x.length - p && q < y.length - p && x[x.length - 1 - q] === y[y.length - 1 - q]) q++;
+        return (p + q) / x.length;
+    }
+    let row = new Uint16Array(s.length + 1);
+    for (let i = 1; i <= b.length; i++) {
+        const next = new Uint16Array(s.length + 1);
+        for (let j = 1; j <= s.length; j++) next[j] = b[i - 1] === s[j - 1] ? row[j - 1] + 1 : Math.max(row[j], next[j - 1]);
+        row = next;
+    }
+    return row[s.length] / b.length;
 };
 // One side's lines for a stretch of base lines, lined up with them: for each base line its version (or null when that
 // side removed it), and the lines that side added before each base line (adds[i]; adds[n] after the last).
