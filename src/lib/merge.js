@@ -1,7 +1,9 @@
 // Three-way merge of a note's lines, for two devices that changed the same note from the same starting version
 // (base): what each side changed is kept, so a box ticked on the phone and another ticked on the desktop both stay
-// ticked. Where both sides changed the same lines differently, mine (the edit being saved now) wins those lines.
-// Lines both sides added at the same spot are all kept (theirs first).
+// ticked. Where both sides changed the same stretch of lines, it's settled line by line (resolve), and a line both
+// changed is merged inside (mergeChars): a box ticked on one side and a word added on the other both stay. Only where
+// both changed the same part of a line does mine (the edit being saved now) win it. Lines both sides added at the
+// same spot are all kept (theirs first).
 
 // The hunks that turn a into b, as { from, to, lines }: a[from..to) is replaced by lines (an insertion when
 // from === to). Longest common subsequence over the lines between the common head and tail.
@@ -37,6 +39,91 @@ const apply = (base, from, to, hunks) => {
     return out;
 };
 
+// Three-way merge inside one line, for when both sides changed the same line: each side's change is the stretch
+// between what it kept of the base's start and end. Changes to different parts of the line both stay (a box ticked
+// on one device and a word added at the end on the other); text both added at the same spot is kept, theirs
+// first. Null when the changes overlap, and the caller lets mine win the line.
+const region = (base, side) => {
+    let start = 0;
+    while (start < base.length && start < side.length && base[start] === side[start]) start++;
+    let end = 0;
+    while (end < base.length - start && end < side.length - start && base[base.length - 1 - end] === side[side.length - 1 - end]) end++;
+    return { from: start, to: base.length - end, text: side.slice(start, side.length - end) };
+};
+const mergeChars = (base, mine, theirs) => {
+    if (mine === theirs || theirs === base) return mine;
+    if (mine === base) return theirs;
+    const m = region(base, mine), t = region(base, theirs);
+    if (m.from === t.from && m.to === t.to && m.text === t.text) return mine;
+    let first, second;
+    if (m.from === m.to && t.from === t.to && m.from === t.from) return base.slice(0, m.from) + t.text + m.text + base.slice(m.from);
+    if (m.to <= t.from && !(m.to === t.from && m.from === m.to && t.from === t.to)) [first, second] = [m, t];
+    else if (t.to <= m.from) [first, second] = [t, m];
+    else return null;
+    // A change that splits an HTML tag of the styled text (<b>, </i>...) could leave it broken: don't merge then.
+    const out = base.slice(0, first.from) + first.text + base.slice(first.to, second.from) + second.text + base.slice(second.to);
+    const tags = (s) => (s.match(/<\/?[a-z]+>/g) ?? []).length;
+    if ((out.match(/</g) ?? []).length !== tags(out)) return null;
+    return out;
+};
+
+// How much of a base line a side's version of it kept (common start and end), 0..1: at half or more it counts as the
+// same line edited, below that as the line replaced by another.
+const kept = (b, s) => {
+    if (b === s) return 1;
+    if (!b.length) return 0;
+    let p = 0;
+    while (p < b.length && p < s.length && b[p] === s[p]) p++;
+    let q = 0;
+    while (q < b.length - p && q < s.length - p && b[b.length - 1 - q] === s[s.length - 1 - q]) q++;
+    return (p + q) / b.length;
+};
+// One side's lines for a stretch of base lines, lined up with them: for each base line its version (or null when that
+// side removed it), and the lines that side added before each base line (adds[i]; adds[n] after the last).
+const align = (b, s) => {
+    const n = b.length, m = s.length;
+    const score = Array.from({ length: n + 1 }, () => new Float64Array(m + 1));
+    const sim = (i, j) => { const k = kept(b[i], s[j]); return k >= 0.5 ? 1 + k : 0; };
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
+        const pair = sim(i, j);
+        score[i][j] = Math.max(score[i + 1][j], score[i][j + 1], pair ? pair + score[i + 1][j + 1] : 0);
+    }
+    const versions = Array(n).fill(null), adds = Array.from({ length: n + 1 }, () => []);
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+        const pair = sim(i, j);
+        if (pair && score[i][j] === pair + score[i + 1][j + 1]) { versions[i++] = s[j++]; }
+        else if (score[i][j] === score[i + 1][j]) i++;
+        else adds[i].push(s[j++]);
+    }
+    while (j < m) adds[n].push(s[j++]);
+    return { versions, adds };
+};
+// Both sides changed the same stretch of base lines: settled line by line. A line both kept is merged inside
+// (mergeChars, mine winning where they overlap); one removed on a side and left as it was on the other goes; removed
+// on one and edited on the other, mine decides. Lines added at the same spot are all kept (theirs first), once when
+// both added the same.
+const resolve = (b, mineLines, theirsLines) => {
+    const mine = align(b, mineLines), theirs = align(b, theirsLines);
+    const out = [];
+    // The same task added on both sides, maybe ticked on one (the same line typed into two copies of the note), is
+    // one task, as mine has it.
+    const task = (line) => line.replace(/^(\t*(?:<[crj]> )?- )\[[ xX]\] /, "$1[ ] ");
+    const adds = (k) => {
+        const m = mine.adds[k];
+        out.push(...theirs.adds[k].filter((line) => !m.some((own) => task(own) === task(line))), ...m);
+    };
+    b.forEach((line, k) => {
+        adds(k);
+        const m = mine.versions[k], t = theirs.versions[k];
+        if (m !== null && t !== null) out.push(mergeChars(line, m, t) ?? m);
+        // Removed by mine: gone, even if theirs edited it. Removed by theirs: gone, unless mine edited it.
+        else if (m !== null && m !== line) out.push(m);
+    });
+    adds(b.length);
+    return out;
+};
+
 const same = (a, b) => a.from === b.from && a.to === b.to && a.lines.join("\n") === b.lines.join("\n");
 
 export const mergeLines = (baseText, mineText, theirsText) => {
@@ -62,8 +149,7 @@ export const mergeLines = (baseText, mineText, theirsText) => {
         if (!theirs.length) out.push(...apply(base, g.from, g.to, mine));
         else if (!mine.length) out.push(...apply(base, g.from, g.to, theirs));
         else if (mine.length === theirs.length && mine.every((h, k) => same(h, theirs[k]))) out.push(...apply(base, g.from, g.to, mine));
-        else if (g.hunks.every((h) => h.from === h.to && h.from === g.from)) out.push(...theirs.flatMap((h) => h.lines), ...mine.flatMap((h) => h.lines));
-        else out.push(...apply(base, g.from, g.to, mine)); // both changed these lines: the edit being saved wins
+        else out.push(...resolve(base.slice(g.from, g.to), apply(base, g.from, g.to, mine), apply(base, g.from, g.to, theirs)));
         pos = g.to;
     }
     out.push(...base.slice(pos));
