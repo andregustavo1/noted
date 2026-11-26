@@ -62,6 +62,25 @@ export const addOp = (queue, op) => {
 // Drops the op a flush sent, unless more changes merged into it (or a delete took its slot) in the meantime.
 export const removeOp = (queue, sent) => queue.filter((q) => !(q.n === sent.n && q.type === sent.type && q.v === sent.v));
 
+// After a note op was sent and saved (row: the server's answer), the changes that merged into its slot while it was
+// on the way stay queued, and now build on that saved version: their base becomes the row, and a create becomes a
+// plain update. Without this the next send still carried the base from before the first one, found the server moved
+// on (by this very device's save), and merged the note against itself: a line added and then ticked during the save
+// came out twice, once unticked and once ticked. Where the server's answer differs from what was sent (sync.js merged
+// in another device's lines), those differences are merged into the queued text too, so the next send keeps them.
+export const rebaseOp = (queue, sent, row, merge) =>
+    queue.map((q) => {
+        if (!(q.type === "note" && sent.type === "note" && q.n === sent.n && q.v !== sent.v)) return q;
+        const changes = { ...q.changes };
+        if (changes.content !== undefined) {
+            changes.content = sent.changes.content !== undefined ? merge(sent.changes.content, changes.content, row.content) : changes.content;
+        }
+        if (changes.title !== undefined && changes.title === sent.changes.title) changes.title = row.title;
+        // eslint-disable-next-line no-unused-vars
+        const { create, ...rest } = q;
+        return { ...rest, changes, base: { title: row.title, content: row.content, updated_at: row.updated_at } };
+    });
+
 export const pendingSettings = (queue) => queue.find((q) => q.type === "settings")?.settings ?? null;
 
 // Fresh server data with the queued ops laid over it, so changes made while (or before) it was fetched stay.

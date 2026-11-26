@@ -18,7 +18,7 @@ import { t } from "../../lib/i18n";
 import { applySettings, fetchSettings, readLocalSettings, sortNotes } from "../../lib/settings";
 import { isRoutine, localDay, nextDayStart, rollover } from "../../lib/routine";
 import { addOp, applyQueue, clearCache, pendingSettings, readCache, readQueue, uuid, writeCache, writeQueue } from "../../lib/queue";
-import { flush, flushedSince } from "../../lib/sync";
+import { flush, flushedSince, isStale, noteSeen } from "../../lib/sync";
 import { animateSpring, project, rubber, tracker } from "../../lib/spring";
 
 
@@ -388,9 +388,15 @@ const Home = () => {
             // Categories are a side dish: if the table is missing (schema.sql not run yet) the names on notes still show.
             const [fetched, cats] = await Promise.all([fetchNotes(), fetchCategories().catch((e) => { console.error(e); return []; })]);
             // Changes sent while this was in flight, then the ones still queued, over the server's (older) answer.
-            const applied = applyQueue({ notes: fetched, categories: cats }, [...flushedSince(userId, started), ...readQueue(userId)]);
+            // A note the answer has in a version older than one a save already brought back keeps the newer one.
+            const ops = [...flushedSince(userId, started), ...readQueue(userId)];
+            const applied = applyQueue({ notes: [], categories: cats }, ops);
             loaded.current = true;
-            setNotes(applied.notes);
+            setNotes((prev) => {
+                const fresh = fetched.map((n) => (isStale(n) ? prev.find((p) => p.id === n.id) ?? n : n));
+                fetched.forEach(noteSeen);
+                return applyQueue({ notes: fresh, categories: [] }, ops).notes;
+            });
             setCategoryList(applied.categories);
         } catch (error) {
             console.error(error);
@@ -533,8 +539,10 @@ const Home = () => {
     // local changes win. A device that slept missed its events; the reload on returning covers that. Deletes carry
     // only the id and aren't filtered by RLS: an unknown id just matches nothing. The open editor takes the new version
     // through its saved prop (NoteEditor).
+    // A row older than one already had (the late echo of an earlier save of this device's) changes nothing.
     const applyRemote = (list, { eventType, new: row, old }) => {
         if (eventType === "DELETE") return list.filter((n) => n.id !== old.id);
+        if (isStale(row)) return list;
         // eslint-disable-next-line no-unused-vars
         const { user_id, ...note } = row;
         const next = list.some((n) => n.id === note.id) ? list.map((n) => (n.id === note.id ? note : n)) : [note, ...list];
@@ -543,10 +551,15 @@ const Home = () => {
     const remote = useRef(null);
     remote.current = (payload) => {
         if (!loaded.current) return;
+        if (payload.eventType !== "DELETE") {
+            if (isStale(payload.new)) return;
+            noteSeen(payload.new); // from here on, older copies are stale (the same stamp still isn't)
+        }
         const order = (list) => sortNotes(list, settings).map((n) => n.id).join();
+        const next = applyRemote(notes, payload);
         const update = () => setNotes((prev) => applyRemote(prev, payload));
         // A card that moves glides like a pin does; an edit that keeps the order just updates in place.
-        if (order(applyRemote(notes, payload)) !== order(notes)) animateNotes(update);
+        if (order(next) !== order(notes)) animateNotes(update);
         else update();
     };
     useEffect(() => {
