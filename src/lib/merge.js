@@ -39,32 +39,42 @@ const apply = (base, from, to, hunks) => {
     return out;
 };
 
-// Three-way merge inside one line, for when both sides changed the same line: each side's change is the stretch
-// between what it kept of the base's start and end. Changes to different parts of the line both stay (a box ticked
-// on one device and a word added at the end on the other); text both added at the same spot is kept, theirs
-// first. Null when the changes overlap, and the caller lets mine win the line.
-const region = (base, side) => {
-    let start = 0;
-    while (start < base.length && start < side.length && base[start] === side[start]) start++;
-    let end = 0;
-    while (end < base.length - start && end < side.length - start && base[base.length - 1 - end] === side[side.length - 1 - end]) end++;
-    return { from: start, to: base.length - end, text: side.slice(start, side.length - end) };
-};
+// Three-way merge inside one line, for when both sides changed the same line: the same as for lines, over its
+// characters. Changes to different parts of the line both stay (a box ticked on one device and a word added on the
+// other), a change both made counts once, and text both added at the same spot is kept, theirs first. Null where the
+// two changed the same characters differently (the caller lets mine win the line), and for a merge that would leave
+// an HTML tag of the styled text (<b>, </i>...) broken.
 const mergeChars = (base, mine, theirs) => {
     if (mine === theirs || theirs === base) return mine;
     if (mine === base) return theirs;
-    const m = region(base, mine), t = region(base, theirs);
-    if (m.from === t.from && m.to === t.to && m.text === t.text) return mine;
-    let first, second;
-    if (m.from === m.to && t.from === t.to && m.from === t.from) return base.slice(0, m.from) + t.text + m.text + base.slice(m.from);
-    if (m.to <= t.from && !(m.to === t.from && m.from === m.to && t.from === t.to)) [first, second] = [m, t];
-    else if (t.to <= m.from) [first, second] = [t, m];
-    else return null;
-    // A change that splits an HTML tag of the styled text (<b>, </i>...) could leave it broken: don't merge then.
-    const out = base.slice(0, first.from) + first.text + base.slice(first.to, second.from) + second.text + base.slice(second.to);
-    const tags = (s) => (s.match(/<\/?[a-z]+>/g) ?? []).length;
-    if ((out.match(/</g) ?? []).length !== tags(out)) return null;
-    return out;
+    const b = [...base], m = [...mine], t = [...theirs];
+    if (b.length * Math.max(m.length, t.length) > 250000) return null; // a huge paragraph: not worth the table
+    const tagged = [
+        ...diff(b, m).map((h) => ({ ...h, side: "mine" })),
+        ...diff(b, t).map((h) => ({ ...h, side: "theirs" })),
+    ].sort((x, y) => x.from - y.from || x.to - y.to);
+    const groups = [];
+    for (const h of tagged) {
+        const g = groups.at(-1);
+        if (g && (h.from < g.to || h.from === g.from)) { g.hunks.push(h); g.to = Math.max(g.to, h.to); }
+        else groups.push({ from: h.from, to: h.to, hunks: [h] });
+    }
+    const out = [];
+    let pos = 0;
+    for (const g of groups) {
+        out.push(...b.slice(pos, g.from));
+        const mh = g.hunks.filter((h) => h.side === "mine"), th = g.hunks.filter((h) => h.side === "theirs");
+        if (!th.length) out.push(...apply(b, g.from, g.to, mh));
+        else if (!mh.length) out.push(...apply(b, g.from, g.to, th));
+        else if (mh.length === th.length && mh.every((h, k) => same(h, th[k]))) out.push(...apply(b, g.from, g.to, mh));
+        else if (g.hunks.every((h) => h.from === h.to)) out.push(...th.flatMap((h) => h.lines), ...mh.flatMap((h) => h.lines));
+        else return null;
+        pos = g.to;
+    }
+    out.push(...b.slice(pos));
+    const text = out.join("");
+    if ((text.match(/</g) ?? []).length !== (text.match(/<\/?[a-z]+>/g) ?? []).length) return null;
+    return text;
 };
 
 // How much of a base line a side's version of it kept (common start and end), 0..1: at half or more it counts as the
