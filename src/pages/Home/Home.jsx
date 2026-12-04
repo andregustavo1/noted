@@ -19,6 +19,7 @@ import { applySettings, fetchSettings, readLocalSettings, sortNotes } from "../.
 import { isRoutine, localDay, nextDayStart, rollover } from "../../lib/routine";
 import { addOp, applyQueue, clearCache, pendingSettings, readCache, readQueue, uuid, writeCache, writeQueue } from "../../lib/queue";
 import { flush, flushedSince, isStale, noteSeen } from "../../lib/sync";
+import { closeTickedReminders } from "../../lib/push";
 import { animateSpring, project, rubber, tracker } from "../../lib/spring";
 
 
@@ -756,6 +757,8 @@ const Home = () => {
     useEffect(() => {
         if (pushNote.current && notes.some((n) => n.id === pushNote.current)) openFromPush.current(pushNote.current);
     }, [notes]);
+    // A ticked task's reminder leaves the notification center (lib/push.js).
+    useEffect(() => { closeTickedReminders(notes).catch(() => {}); }, [notes]);
     useEffect(() => {
         const id = new URLSearchParams(window.location.search).get("note");
         if (id) {

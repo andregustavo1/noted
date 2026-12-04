@@ -50,10 +50,20 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(staleWhileRevalidate(request));
 });
 
-// Task reminders, sent by supabase/functions/send-reminders: { title: the task, body: the note's title, note: its id }.
+// Task reminders, sent by supabase/functions/send-reminders: { title: the task, body: the note's title, note: its id,
+// at: the task's time (ms), task: its text }. One notification per task: an unticked task rings again every day, and
+// the new ring replaces yesterday's (closed first, so it alerts again like a new one) instead of piling up.
+// The app closes it once the task is ticked (src/lib/push.js, closeTickedReminders).
+const tagOf = ({ note, at, task }) => (at === undefined ? undefined : `${note} ${at} ${task}`);
+
 self.addEventListener("push", (event) => {
-    const { title, body, note } = event.data.json();
-    event.waitUntil(self.registration.showNotification(title, { body, data: { note }, icon: "/icon-192.png" }));
+    const data = event.data.json();
+    const { title, body, note, at, task } = data;
+    const tag = tagOf(data);
+    event.waitUntil((async () => {
+        if (tag) (await self.registration.getNotifications({ tag })).forEach((n) => n.close());
+        await self.registration.showNotification(title, { body, tag, renotify: Boolean(tag), data: { note, at, task }, icon: "/icon-192.png" });
+    })());
 });
 
 // Tapping one brings the app up on that note: an open window gets a message, otherwise the app opens with ?note=.

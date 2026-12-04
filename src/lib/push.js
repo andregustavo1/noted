@@ -1,5 +1,7 @@
 import { supabase, unwrap } from "./supabase";
 import { t } from "./i18n";
+import { parseLine } from "./lines";
+import { plain } from "./richtext";
 
 // Task reminders arrive as Web Push (supabase/functions/send-reminders). iOS only offers it to the home-screen app,
 // and it needs the service worker, which only production builds register (main.jsx).
@@ -32,4 +34,29 @@ export const disablePush = async () => {
     if (!sub) return;
     unwrap(await supabase.from("push_subscriptions").delete().eq("endpoint", sub.endpoint));
     await sub.unsubscribe();
+};
+
+// A task's text as the push carries it (schema.sql strips the tags, send-reminders sends it as task), spaces evened out
+// on both sides so a nbsp typed in the editor still matches.
+const taskText = (text) => text.replace(/\s+/g, " ").trim();
+
+// Closes the reminder notifications whose task is no longer waiting: ticked, rescheduled (a repeating one ticked moves
+// to its next date) or removed. Runs on every change to the notes, so ticking in the app clears it within a save, and
+// a tick on another device clears it once this one gets the change. A notification for a note this device doesn't
+// have yet is left alone.
+export const closeTickedReminders = async (notes) => {
+    const reg = await registration();
+    if (!reg?.getNotifications) return;
+    for (const shown of await reg.getNotifications()) {
+        const { note: id, at, task } = shown.data ?? {};
+        if (at === undefined) continue; // sent before notifications carried their task
+        const note = notes.find((n) => n.id === id);
+        if (!note) continue;
+        const waiting = note.content.split("\n").some((raw) => {
+            const line = parseLine(raw);
+            return line.remind && !line.done && new Date(line.remind.at).getTime() === at
+                && (taskText(plain(line.text)) || "Lembrete") === taskText(task);
+        });
+        if (!waiting) shown.close();
+    }
 };

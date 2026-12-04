@@ -111,6 +111,8 @@ create policy "Require MFA when enrolled" on public.categories
 -- Task reminders (push notifications) ---------------------------------------------------------------------------
 -- A task line may carry one "<@2026-10-09T18:00:00.000Z w> " after its box (src/lib/lines.js; repeat d/w/m/2m/3m/6m/y). Saving a note rebuilds
 -- its rows in reminders; every minute pg_cron calls the send-reminders Edge Function, which sends what's due.
+-- A task left unticked rings again every day at its hour (a Monday 8:00 one on Tuesday 8:00, Wednesday...) until it's
+-- ticked; a repeating one ticked in the app moves to its next date (NoteEditor), so it stops nagging the same way.
 -- One-time setup (once, in the SQL Editor), so the cron job knows where the function lives:
 --   select vault.create_secret('https://<project-ref>.supabase.co', 'project_url');
 create extension if not exists pg_cron;
@@ -144,6 +146,9 @@ create table if not exists public.reminders (
     repeat text not null default '',
     remind_at timestamptz not null
 );
+
+-- Ticked repeating tasks (left ticked, e.g. in a routine) ring on their schedule; unticked ones ring daily.
+alter table public.reminders add column if not exists done boolean not null default false;
 
 create index if not exists reminders_remind_at_idx on public.reminders (remind_at);
 
@@ -187,6 +192,7 @@ as $$
 $$;
 
 -- Rebuilds a note's reminders from its content. Ticked one-time tasks don't ring; repeating ones (routines) still do.
+-- An unticked task rings at its time, and once that has passed, daily at the same hour until it's ticked.
 -- A line it can't read is skipped: a reminder must never stop a note from saving.
 create or replace function public.sync_reminders()
 returns trigger
@@ -197,13 +203,14 @@ as $$
 begin
     delete from public.reminders where note_id = new.id;
     begin
-        insert into public.reminders (note_id, user_id, body, base_at, repeat, remind_at)
-        select new.id, new.user_id, body, base_at, rep, next_at
+        insert into public.reminders (note_id, user_id, body, base_at, repeat, done, remind_at)
+        select new.id, new.user_id, body, base_at, rep, done, next_at
         from (
             select at as base_at, rep, done,
                 coalesce(nullif(btrim(replace(replace(replace(replace(regexp_replace(html, '<[^>]*>', '', 'g'),
                     '&nbsp;', ' '), '&lt;', '<'), '&gt;', '>'), '&amp;', '&')), ''), 'Lembrete') as body,
-                public.next_occurrence(at, rep, public.reminder_tz(new.user_id), now()) as next_at
+                public.next_occurrence(at, case when done then rep else 'd' end, public.reminder_tz(new.user_id), now())
+                    as next_at
             from (
                 select m[1] <> ' ' as done, m[2]::timestamptz as at, coalesce(m[3], '') as rep, m[4] as html
                 from regexp_matches(new.content,
@@ -226,24 +233,25 @@ create trigger notes_sync_reminders
 -- Reminders written before this trigger existed.
 update public.notes set content = content where content like '%<@%';
 
--- Takes what's due: one-time reminders are removed, repeating ones move to their next time. Called by the Edge
+-- Takes what's due and moves it to its next time: tomorrow at the same hour while the task is unticked, the next
+-- repeat for a ticked repeating one. Rows only go away when the task is ticked (the trigger). Called by the Edge
 -- Function with the service role only.
-create or replace function public.claim_due_reminders()
-returns table (user_id uuid, note_id uuid, title text, body text)
+drop function if exists public.claim_due_reminders();
+create function public.claim_due_reminders()
+returns table (user_id uuid, note_id uuid, title text, body text, base_at timestamptz)
 language sql
 security definer
 set search_path = ''
 as $$
     with due as (
         select * from public.reminders where remind_at <= now() for update skip locked
-    ), gone as (
-        delete from public.reminders r using due where r.id = due.id and due.repeat = ''
     ), moved as (
         update public.reminders r
-        set remind_at = public.next_occurrence(due.base_at, due.repeat, public.reminder_tz(due.user_id), now())
-        from due where r.id = due.id and due.repeat <> ''
+        set remind_at = public.next_occurrence(due.base_at, case when due.done then due.repeat else 'd' end,
+            public.reminder_tz(due.user_id), now())
+        from due where r.id = due.id
     )
-    select due.user_id, due.note_id, n.title, due.body from due join public.notes n on n.id = due.note_id;
+    select due.user_id, due.note_id, n.title, due.body, due.base_at from due join public.notes n on n.id = due.note_id;
 $$;
 
 revoke execute on function public.claim_due_reminders() from public, anon, authenticated;

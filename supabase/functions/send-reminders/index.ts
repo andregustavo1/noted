@@ -1,5 +1,6 @@
 // Called every minute by pg_cron (supabase/schema.sql): sends a push for each reminder that's due to every device
-// of its owner. Deploy without JWT checks: it only sends what's already due, so calling it early does nothing.
+// of its owner. An unticked task comes back due every day at its hour until it's ticked.
+// Deploy without JWT checks: it only sends what's already due, so calling it early does nothing.
 //   supabase functions deploy send-reminders --no-verify-jwt
 // Secrets: VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT ("mailto:you@example.com").
 import { createClient } from "npm:@supabase/supabase-js@2";
@@ -21,7 +22,9 @@ Deno.serve(async () => {
     await Promise.all(due.flatMap((r) => subs.filter((s) => s.user_id === r.user_id).map((s) =>
         webpush.sendNotification(
             { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
-            JSON.stringify({ title: r.body, body: r.title || "Noted", note: r.note_id }),
+            // at (the task's own time, in ms) and task identify the task, so its daily rings replace each other
+            // (tag, public/sw.js) and the app can close the notification once it's ticked (src/lib/push.js).
+            JSON.stringify({ title: r.body, body: r.title || "Noted", note: r.note_id, at: new Date(r.base_at).getTime(), task: r.body }),
             { TTL: 3600, urgency: "high" },
         ).catch(async (e) => {
             // The app was removed from the home screen (or notifications turned off): that device is gone.
